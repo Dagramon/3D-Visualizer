@@ -1,0 +1,412 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { OutlinePass } from 'three/addons/postprocessing/OutlinePass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+export class Viewer {
+    constructor(container, onSelect) {
+        this.container = container;
+        this.onSelect = onSelect;
+
+        this.scene = new THREE.Scene();
+        this.scene.background = new THREE.Color(0xffffff);
+
+        this.camera = new THREE.PerspectiveCamera(45, 1, 0.1, 1000);
+        this.camera.position.set(6, 4, 6);
+
+        this.renderer = new THREE.WebGLRenderer({ antialias: true });
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        this.container.appendChild(this.renderer.domElement);
+
+        this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+        this.controls.enableDamping = true;
+
+        this.scene.add(new THREE.AmbientLight(0xffffff, 1.5));
+        const light = new THREE.DirectionalLight(0xffffff, 1.5);
+        light.position.set(5, 8, 6);
+        this.scene.add(light);
+
+        this.composer = new EffectComposer(this.renderer);
+        this.composer.addPass(new RenderPass(this.scene, this.camera));
+
+        this.outlinePass = new OutlinePass(new THREE.Vector2(1, 1), this.scene, this.camera);
+        this.outlinePass.edgeStrength = 4;
+        this.outlinePass.edgeThickness = 1.5;
+        this.outlinePass.edgeGlow = 0;
+        this.outlinePass.visibleEdgeColor.set(0xff0000);
+        this.outlinePass.hiddenEdgeColor.set(0x8b0000);
+
+        this.outlinePass.overlayMaterial.blending = THREE.NormalBlending;
+        this.outlinePass.overlayMaterial.transparent = true;
+        this.outlinePass.overlayMaterial.depthTest = false;
+        this.outlinePass.overlayMaterial.depthWrite = false;
+
+        this.composer.addPass(this.outlinePass);
+        this.composer.addPass(new OutputPass());
+
+        this.raycaster = new THREE.Raycaster();
+        this.pointer = new THREE.Vector2();
+        this.pointerStart = null;
+
+        this.modelRoot = null;
+        this.parts = [];
+        this.selected = null;
+        this.gridGuides = null;
+        this.gridBox = null;
+        this.gridMode = false;
+        this.explodeFactor = 0;
+        this.focusedPart = null;
+        this.focusCenter = new THREE.Vector3();
+
+        this.renderer.domElement.addEventListener('pointerdown', (event) => {
+            this.pointerStart = { x: event.clientX, y: event.clientY };
+        });
+        this.renderer.domElement.addEventListener('pointerup', (event) => this.handlePointerUp(event));
+        this.renderer.domElement.addEventListener('dblclick', (event) => this.handleDoubleClick(event));
+        window.addEventListener('resize', () => this.resize());
+        window.visualViewport?.addEventListener('resize', () => this.resize());
+
+        if (typeof ResizeObserver !== 'undefined') {
+            this.resizeObserver = new ResizeObserver(() => this.resize());
+            this.resizeObserver.observe(this.container);
+        }
+
+        this.resize();
+        this.animate();
+    }
+
+    setModel(root, parts) {
+        this.clearModel();
+
+        this.modelRoot = root;
+        this.parts = parts;
+        this.scene.add(root);
+
+        this.computeExplodeVectors();
+        this.computeGridLayout();
+        this.fitCamera();
+        this.select(null);
+    }
+
+    clearModel() {
+        if (this.gridGuides) {
+            this.scene.remove(this.gridGuides);
+            this.gridGuides.geometry.dispose();
+            this.gridGuides.material.dispose();
+            this.gridGuides = null;
+        }
+
+        this.gridBox = null;
+        this.gridMode = false;
+        this.explodeFactor = 0;
+
+        if (!this.modelRoot) return;
+
+        this.scene.remove(this.modelRoot);
+        this.modelRoot.traverse((object) => {
+            if (!object.isMesh) return;
+            object.geometry?.dispose();
+            const materials = Array.isArray(object.material) ? object.material : [object.material];
+            materials.filter(Boolean).forEach((material) => material.dispose());
+        });
+
+        this.modelRoot = null;
+        this.parts = [];
+        this.selected = null;
+        this.focusedPart = null;
+        if (this.outlinePass) this.outlinePass.selectedObjects = [];
+    }
+
+    computeExplodeVectors() {
+        if (!this.modelRoot || this.parts.length === 0) return;
+
+        this.modelRoot.updateMatrixWorld(true);
+        const modelBox = new THREE.Box3().setFromObject(this.modelRoot);
+        const center = modelBox.getCenter(new THREE.Vector3());
+        const size = modelBox.getSize(new THREE.Vector3());
+        const modelRadius = Math.max(size.x, size.y, size.z) / 2;
+        const margin = Math.max(modelRadius * 0.12, 0.25);
+
+        const items = this.parts.map((part, index) => {
+            const box = new THREE.Box3().setFromObject(part.mesh);
+            const partSize = box.getSize(new THREE.Vector3());
+            return {
+                part,
+                index,
+                worldCenter: box.getCenter(new THREE.Vector3()),
+                radius: Math.max(partSize.x, partSize.y, partSize.z) / 2,
+            };
+        });
+
+        const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+        const directions = items.map(({ worldCenter, index }) => {
+            const direction = worldCenter.clone().sub(center);
+            if (direction.lengthSq() < (modelRadius * 0.05) ** 2) {
+                const y = 1 - ((index + 0.5) / items.length) * 2;
+                const ring = Math.sqrt(Math.max(0, 1 - y * y));
+                direction.set(Math.cos(goldenAngle * index) * ring, y, Math.sin(goldenAngle * index) * ring);
+            }
+            return direction.normalize();
+        });
+
+        const placed = [];
+        items.sort((a, b) => b.radius - a.radius).forEach((item) => {
+            const direction = directions[item.index];
+            let distance = modelRadius + item.radius + margin;
+            let target = center.clone();
+
+            for (let attempt = 0; attempt < 50; attempt++) {
+                target = center.clone().addScaledVector(direction, distance);
+                let shifted = false;
+
+                for (const other of placed) {
+                    const required = item.radius + other.radius + margin;
+                    const overlap = required - target.distanceTo(other.position);
+                    if (overlap > 0) {
+                        distance += overlap + margin;
+                        shifted = true;
+                        break;
+                    }
+                }
+
+                if (!shifted) break;
+            }
+
+            placed.push({ position: target, radius: item.radius });
+
+            const geometry = item.part.mesh.geometry;
+            if (!geometry.boundingBox) geometry.computeBoundingBox();
+            const localCenter = geometry.boundingBox.getCenter(new THREE.Vector3());
+            const targetLocal = item.part.mesh.parent.worldToLocal(target.clone());
+            item.part.explodePosition = targetLocal.sub(localCenter.multiply(item.part.baseScale));
+        });
+    }
+
+    computeGridLayout() {
+        if (!this.modelRoot || this.parts.length === 0) return;
+
+        this.modelRoot.updateMatrixWorld(true);
+        const modelBox = new THREE.Box3().setFromObject(this.modelRoot);
+        const center = modelBox.getCenter(new THREE.Vector3());
+        const modelSize = modelBox.getSize(new THREE.Vector3());
+
+        let maxWidth = 0;
+        let maxHeight = 0;
+        this.parts.forEach((part) => {
+            const size = new THREE.Box3().setFromObject(part.mesh).getSize(new THREE.Vector3());
+            maxWidth = Math.max(maxWidth, size.x);
+            maxHeight = Math.max(maxHeight, size.y);
+        });
+
+        const columns = this.parts.length <= 4 ? this.parts.length : Math.ceil(Math.sqrt(this.parts.length));
+        const rows = Math.ceil(this.parts.length / columns);
+        const cellWidth = Math.max(maxWidth * 1.35, 1.2);
+        const cellHeight = Math.max(maxHeight * 1.35, 1.2);
+        const gridWidth = columns * cellWidth;
+        const gridHeight = rows * cellHeight;
+        const minX = center.x - gridWidth / 2;
+        const maxY = center.y + gridHeight / 2;
+        const depth = Math.max(modelSize.z, 1);
+
+        this.parts.forEach((part, index) => {
+            const column = index % columns;
+            const row = Math.floor(index / columns);
+            const targetWorld = new THREE.Vector3(
+                minX + cellWidth * (column + 0.5),
+                maxY - cellHeight * (row + 0.5),
+                center.z,
+            );
+
+            const size = new THREE.Box3().setFromObject(part.mesh).getSize(new THREE.Vector3());
+            const factor = Math.min(
+                1,
+                (cellWidth * 0.8) / Math.max(size.x, 0.001),
+                (cellHeight * 0.8) / Math.max(size.y, 0.001),
+            );
+
+            part.baseScale = part.mesh.scale.clone();
+            part.gridScale = part.baseScale.clone().multiplyScalar(factor);
+
+            const geometry = part.mesh.geometry;
+            if (!geometry.boundingBox) geometry.computeBoundingBox();
+            const localCenter = geometry.boundingBox.getCenter(new THREE.Vector3());
+            const targetLocal = part.mesh.parent.worldToLocal(targetWorld.clone());
+            part.gridPosition = targetLocal.sub(localCenter.multiply(part.gridScale));
+        });
+
+        const guideZ = center.z - depth / 2 - 0.1;
+        const points = [];
+        for (let row = 0; row < rows; row++) {
+            for (let column = 0; column < columns; column++) {
+                const x0 = minX + column * cellWidth;
+                const x1 = x0 + cellWidth;
+                const y1 = maxY - row * cellHeight;
+                const y0 = y1 - cellHeight;
+                points.push(
+                    new THREE.Vector3(x0, y0, guideZ), new THREE.Vector3(x1, y0, guideZ),
+                    new THREE.Vector3(x1, y0, guideZ), new THREE.Vector3(x1, y1, guideZ),
+                    new THREE.Vector3(x1, y1, guideZ), new THREE.Vector3(x0, y1, guideZ),
+                    new THREE.Vector3(x0, y1, guideZ), new THREE.Vector3(x0, y0, guideZ),
+                );
+            }
+        }
+
+        const geometry = new THREE.BufferGeometry().setFromPoints(points);
+        const material = new THREE.LineBasicMaterial({ color: 0xcccccc });
+        this.gridGuides = new THREE.LineSegments(geometry, material);
+        this.gridGuides.visible = false;
+        this.scene.add(this.gridGuides);
+
+        this.gridBox = new THREE.Box3(
+            new THREE.Vector3(minX - 0.2, center.y - gridHeight / 2 - 0.2, guideZ - 0.1),
+            new THREE.Vector3(minX + gridWidth + 0.2, center.y + gridHeight / 2 + 0.2, center.z + depth / 2 + 0.1),
+        );
+    }
+
+    setExplode(factor, gridMode = this.gridMode) {
+        this.gridMode = gridMode;
+        this.explodeFactor = factor;
+        const amount = gridMode ? Math.min(factor, 1) : factor;
+
+        this.parts.forEach((part) => {
+            if (gridMode && part.gridPosition && part.gridScale) {
+                part.mesh.position.lerpVectors(part.basePosition, part.gridPosition, amount);
+                part.mesh.scale.lerpVectors(part.baseScale, part.gridScale, amount);
+            } else {
+                const target = part.explodePosition ?? part.basePosition;
+                part.mesh.position.lerpVectors(part.basePosition, target, factor);
+                part.mesh.scale.copy(part.baseScale);
+            }
+        });
+
+        this.modelRoot?.updateMatrixWorld(true);
+        if (this.gridGuides) this.gridGuides.visible = gridMode && factor > 0.01;
+        if (this.modelRoot && !this.focusedPart) {
+            this.fitCamera(gridMode && this.gridBox ? this.gridBox : null);
+        }
+    }
+
+    setGridMode(enabled) {
+        this.gridMode = enabled;
+        this.setExplode(this.explodeFactor, enabled);
+        if (!this.focusedPart) this.fitCamera(enabled && this.gridBox ? this.gridBox : null);
+    }
+
+    select(part, point = null) {
+        this.selected = part ?? null;
+        this.outlinePass.selectedObjects = this.selected ? [this.selected.mesh] : [];
+        this.onSelect?.(this.selected, point);
+    }
+
+    selectById(id, point = null) {
+        this.select(this.parts.find((part) => part.id === id) ?? null, point);
+    }
+
+    pickPart(event) {
+        if (this.parts.length === 0) return null;
+
+        const rect = this.renderer.domElement.getBoundingClientRect();
+        this.pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+        this.pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+        this.raycaster.setFromCamera(this.pointer, this.camera);
+        const hits = this.raycaster.intersectObjects(this.parts.map((part) => part.mesh), false);
+        if (hits.length === 0) return null;
+
+        return this.parts.find((part) => part.mesh === hits[0].object) ?? null;
+    }
+
+    focusOnPart(part) {
+        if (!part) return;
+
+        this.focusedPart = part;
+        this.modelRoot?.updateMatrixWorld(true);
+
+        const box = new THREE.Box3().setFromObject(part.mesh);
+        if (box.isEmpty()) return;
+
+        const center = box.getCenter(new THREE.Vector3());
+        const size = box.getSize(new THREE.Vector3());
+        const radius = Math.max(size.x, size.y, size.z, 1) / 2;
+        const halfFov = THREE.MathUtils.degToRad(this.camera.fov / 2);
+        const distance = (radius / Math.tan(halfFov)) * 2.2;
+
+        const direction = this.camera.position.clone().sub(this.controls.target).normalize();
+        if (direction.lengthSq() < 1e-6) direction.set(1, 0.8, 1).normalize();
+
+        this.camera.position.copy(center).addScaledVector(direction, distance);
+        this.focusCenter.copy(center);
+        this.controls.target.copy(center);
+        this.controls.update();
+    }
+
+    resetCamera() {
+        this.focusedPart = null;
+        this.fitCamera(this.gridMode && this.gridBox ? this.gridBox : null);
+    }
+
+    fitCamera(box = null) {
+        const targetBox = box ?? (this.modelRoot ? new THREE.Box3().setFromObject(this.modelRoot) : null);
+        if (!targetBox || targetBox.isEmpty()) return;
+
+        const size = targetBox.getSize(new THREE.Vector3());
+        const center = targetBox.getCenter(new THREE.Vector3());
+        const halfFov = THREE.MathUtils.degToRad(this.camera.fov / 2);
+        const limitingSize = Math.max(size.y, size.x / this.camera.aspect, size.z, 1);
+        const distance = (limitingSize / (2 * Math.tan(halfFov))) * 1.5;
+
+        const direction = new THREE.Vector3(1, 0.8, 1).normalize();
+        this.camera.position.copy(center).addScaledVector(direction, distance);
+        this.controls.target.copy(center);
+        this.controls.update();
+    }
+
+    handlePointerUp(event) {
+        if (!this.pointerStart) return;
+
+        const moved = Math.hypot(event.clientX - this.pointerStart.x, event.clientY - this.pointerStart.y);
+        this.pointerStart = null;
+        if (moved > 4) return;
+
+        const part = this.pickPart(event);
+        this.select(part, part ? { x: event.clientX, y: event.clientY } : null);
+    }
+
+    handleDoubleClick(event) {
+        this.focusOnPart(this.pickPart(event));
+    }
+
+    resize() {
+        const width = this.container.clientWidth || 1;
+        const height = this.container.clientHeight || 1;
+        const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+
+        this.renderer.setPixelRatio(pixelRatio);
+        this.renderer.setSize(width, height, false);
+        this.composer.setPixelRatio(pixelRatio);
+        this.composer.setSize(width, height);
+
+        this.camera.aspect = width / height;
+        this.camera.updateProjectionMatrix();
+    }
+
+    animate() {
+        requestAnimationFrame(() => this.animate());
+
+        if (this.focusedPart) {
+            this.modelRoot?.updateMatrixWorld(true);
+            const box = new THREE.Box3().setFromObject(this.focusedPart.mesh);
+            if (!box.isEmpty()) {
+                const center = box.getCenter(new THREE.Vector3());
+                this.camera.position.add(center.clone().sub(this.focusCenter));
+                this.focusCenter.copy(center);
+                this.controls.target.copy(center);
+            }
+        }
+
+        this.controls.update();
+        this.composer.render();
+    }
+}
