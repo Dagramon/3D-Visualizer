@@ -65,11 +65,15 @@ export class Viewer {
         });
         this.renderer.domElement.addEventListener('pointerup', (event) => this.handlePointerUp(event));
         this.renderer.domElement.addEventListener('dblclick', (event) => this.handleDoubleClick(event));
-        window.addEventListener('resize', () => this.resize());
-        window.visualViewport?.addEventListener('resize', () => this.resize());
+        const onResize = () => {
+            this.resize();
+            this.refitCamera();
+        };
+        window.addEventListener('resize', onResize);
+        window.visualViewport?.addEventListener('resize', onResize);
 
         if (typeof ResizeObserver !== 'undefined') {
-            this.resizeObserver = new ResizeObserver(() => this.resize());
+            this.resizeObserver = new ResizeObserver(onResize);
             this.resizeObserver.observe(this.container);
         }
 
@@ -284,14 +288,20 @@ export class Viewer {
         this.modelRoot?.updateMatrixWorld(true);
         if (this.gridGuides) this.gridGuides.visible = gridMode && factor > 0.01;
         if (this.modelRoot && !this.focusedPart) {
-            this.fitCamera(gridMode && this.gridBox ? this.gridBox : null);
+            this.fitCamera(this.getFitBox());
         }
+    }
+
+    getFitBox() {
+        if (this.gridMode && this.explodeFactor > 0.01 && this.gridBox) {
+            return this.gridBox;
+        }
+        return this.modelRoot ? new THREE.Box3().setFromObject(this.modelRoot) : null;
     }
 
     setGridMode(enabled) {
         this.gridMode = enabled;
         this.setExplode(this.explodeFactor, enabled);
-        if (!this.focusedPart) this.fitCamera(enabled && this.gridBox ? this.gridBox : null);
     }
 
     select(part, point = null) {
@@ -344,21 +354,51 @@ export class Viewer {
 
     resetCamera() {
         this.focusedPart = null;
-        this.fitCamera(this.gridMode && this.gridBox ? this.gridBox : null);
+        this.fitCamera(this.getFitBox());
     }
 
-    fitCamera(box = null) {
+    fitCamera(box = null, keepOrientation = false) {
         const targetBox = box ?? (this.modelRoot ? new THREE.Box3().setFromObject(this.modelRoot) : null);
         if (!targetBox || targetBox.isEmpty()) return;
 
-        const size = targetBox.getSize(new THREE.Vector3());
         const center = targetBox.getCenter(new THREE.Vector3());
         const halfFov = THREE.MathUtils.degToRad(this.camera.fov / 2);
-        const limitingSize = Math.max(size.y, size.x / this.camera.aspect, size.z, 1);
-        const distance = (limitingSize / (2 * Math.tan(halfFov))) * 1.5;
+        const tanV = Math.tan(halfFov);
+        const tanH = tanV * this.camera.aspect;
 
-        const direction = new THREE.Vector3(1, 0.8, 1).normalize();
-        this.camera.position.copy(center).addScaledVector(direction, distance);
+        let direction;
+        if (keepOrientation) {
+            direction = this.camera.position.clone().sub(this.controls.target);
+            if (direction.lengthSq() < 1e-6) direction.set(1, 0.8, 1);
+            direction.normalize();
+        } else {
+            direction = new THREE.Vector3(1, 0.8, 1).normalize();
+        }
+
+        const forward = direction.clone().negate();
+        const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0, 1, 0));
+        if (right.lengthSq() < 1e-6) right.set(1, 0, 0);
+        right.normalize();
+        const up = new THREE.Vector3().crossVectors(right, forward).normalize();
+
+        let distance = 0;
+        for (let i = 0; i < 8; i++) {
+            const offset = new THREE.Vector3(
+                (i & 1) ? targetBox.max.x : targetBox.min.x,
+                (i & 2) ? targetBox.max.y : targetBox.min.y,
+                (i & 4) ? targetBox.max.z : targetBox.min.z,
+            ).sub(center);
+            const towardCamera = offset.dot(direction);
+            const horizontal = Math.abs(offset.dot(right));
+            const vertical = Math.abs(offset.dot(up));
+            distance = Math.max(
+                distance,
+                towardCamera + horizontal / Math.max(tanH, 1e-4),
+                towardCamera + vertical / Math.max(tanV, 1e-4),
+            );
+        }
+
+        this.camera.position.copy(center).addScaledVector(direction, Math.max(distance * 1.12, 0.5));
         this.controls.target.copy(center);
         this.controls.update();
     }
@@ -376,6 +416,11 @@ export class Viewer {
 
     handleDoubleClick(event) {
         this.focusOnPart(this.pickPart(event));
+    }
+
+    refitCamera() {
+        if (!this.modelRoot || this.focusedPart) return;
+        this.fitCamera(this.getFitBox(), true);
     }
 
     resize() {

@@ -162,8 +162,7 @@ function loadDemo() {
 
 function saveSelectedPart() {
     if (!selectedPart) {
-        setStatus('Сначала выберите часть модели', true);
-        return;
+        throw new Error('Сначала выберите часть модели');
     }
 
     const record = upsertPart(metadata, selectedPart.id, elements.partName.value, elements.partDescription.value);
@@ -174,8 +173,7 @@ function saveSelectedPart() {
 
 function deleteSelectedPart() {
     if (!selectedPart) {
-        setStatus('Сначала выберите часть модели', true);
-        return;
+        throw new Error('Сначала выберите часть модели');
     }
 
     removePart(metadata, selectedPart.id);
@@ -186,8 +184,7 @@ function deleteSelectedPart() {
 
 function downloadMetadata() {
     if (!parts.length) {
-        setStatus('Сначала загрузите модель', true);
-        return;
+        throw new Error('Сначала загрузите модель');
     }
 
     const blob = new Blob([serializeMetadata(metadata, parts)], { type: 'application/json' });
