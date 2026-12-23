@@ -3,13 +3,26 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#f5f2fb">
     <title>3D-Visualizer</title>
     <link rel="stylesheet" href="CSS/styles.css">
 </head>
 <body>
 <header>
-    <h1>3D-Visualizer</h1>
-    <div class="mode-switch">
+    <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2.8 20 7.4v9.2L12 21.2 4 16.6V7.4L12 2.8Z"/>
+                <path d="M4 7.4 12 12l8-4.6"/>
+                <path d="M12 12v9.2"/>
+            </svg>
+        </span>
+        <div class="brand-text">
+            <h1>3D-Visualizer</h1>
+            <span class="brand-subtitle">Просмотр 3D-моделей и описаний</span>
+        </div>
+    </div>
+    <div class="mode-switch" role="group" aria-label="Режим работы">
         <button type="button" data-mode="user" class="active">Пользователь</button>
         <button type="button" data-mode="developer">Разработчик</button>
     </div>
@@ -18,44 +31,69 @@
 <main>
     <section class="workspace">
         <div class="controls">
-            <label>Модель (.obj, .glb, .gltf)
-                <input id="model-input" type="file" accept=".obj,.glb,.gltf">
-            </label>
-            <label>Описание (.json)
-                <input id="json-input" type="file" accept=".json,application/json">
-            </label>
-            <button type="button" id="demo-button">Загрузить пример</button>
-            <label class="grid-control"><input id="grid-mode" type="checkbox"> Разложить сеткой</label>
-            <label class="explode-control">Разборка
-                <input id="explode" type="range" min="0" max="2" step="0.05" value="0">
-                <span id="explode-value">0</span>
-            </label>
+            <div class="control-group">
+                <label class="file-field">
+                    <span class="field-caption">Модель (.obj, .glb, .gltf)</span>
+                    <input id="model-input" type="file" accept=".obj,.glb,.gltf">
+                </label>
+                <label class="file-field">
+                    <span class="field-caption">Описание (.json)</span>
+                    <input id="json-input" type="file" accept=".json,application/json">
+                </label>
+                <button type="button" id="demo-button">Загрузить пример</button>
+            </div>
+            <div class="control-group control-group--view">
+                <label class="grid-control">
+                    <input id="grid-mode" type="checkbox">
+                    <span class="switch" aria-hidden="true"></span>
+                    <span>Разложить сеткой</span>
+                </label>
+                <label class="explode-control">
+                    <span class="explode-head">
+                        <span>Разборка</span>
+                        <span id="explode-value" class="value-badge">0</span>
+                    </span>
+                    <input id="explode" type="range" min="0" max="2" step="0.05" value="0">
+                </label>
+            </div>
         </div>
 
         <div id="viewport" class="viewport">
             <div id="viewport-info" class="viewport-info" hidden><strong id="viewport-name"></strong><span id="viewport-description"></span></div>
-            <button type="button" id="reset-camera" class="viewport-reset">Сброс камеры</button>
+            <button type="button" id="reset-camera" class="viewport-reset">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 12a9 9 0 1 0 3-6.7"/>
+                    <path d="M3 4v5h5"/>
+                </svg>
+                Сброс камеры
+            </button>
         </div>
         <div id="status" class="status">Загрузите модель или нажмите «Загрузить пример».</div>
     </section>
 
     <aside class="sidebar">
-        <h2>Модель</h2>
-        <div id="model-info" class="info-block">Название и описание появятся после загрузки JSON.</div>
+        <div class="sidebar-section">
+            <h2>Модель</h2>
+            <div id="model-info" class="info-block">Название и описание появятся после загрузки JSON.</div>
+        </div>
 
-        <h2>Части модели</h2>
-        <div id="part-list" class="part-list"></div>
+        <div class="sidebar-section">
+            <h2>Части модели</h2>
+            <div id="part-list" class="part-list"></div>
+        </div>
 
-        <h2>Выбранная часть</h2>
-        <div id="part-info" class="info-block">Выберите часть в сцене или из списка.</div>
+        <div class="sidebar-section">
+            <h2>Выбранная часть</h2>
+            <div id="part-info" class="info-block">Выберите часть в сцене или из списка.</div>
+        </div>
 
         <section id="editor" hidden>
             <h2>Редактор описания</h2>
             <label>Название части
-                <input id="part-name" type="text">
+                <input id="part-name" type="text" placeholder="Например, Корпус">
             </label>
             <label>Описание части
-                <textarea id="part-description" rows="4"></textarea>
+                <textarea id="part-description" rows="4" placeholder="Назначение и особенности части"></textarea>
             </label>
             <div class="button-row">
                 <button type="button" id="save-part">Сохранить часть</button>
@@ -64,10 +102,10 @@
 
             <h3>Описание модели</h3>
             <label>Название модели
-                <input id="model-name" type="text">
+                <input id="model-name" type="text" placeholder="Название модели">
             </label>
             <label>Описание модели
-                <textarea id="model-description" rows="3"></textarea>
+                <textarea id="model-description" rows="3" placeholder="Краткое описание модели"></textarea>
             </label>
             <button type="button" id="download-json">Скачать JSON</button>
         </section>

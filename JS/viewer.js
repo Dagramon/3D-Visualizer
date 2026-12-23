@@ -11,13 +11,14 @@ export class Viewer {
         this.onSelect = onSelect;
 
         this.scene = new THREE.Scene();
-        this.scene.background = new THREE.Color(0xffffff);
+        this.scene.background = this.createBackdropTexture();
 
         this.camera = new THREE.PerspectiveCamera(45, 1, 0.1, 1000);
         this.camera.position.set(6, 4, 6);
 
         this.renderer = new THREE.WebGLRenderer({ antialias: true });
         this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        this.renderer.shadowMap.enabled = false;
         this.container.appendChild(this.renderer.domElement);
 
         this.controls = new OrbitControls(this.camera, this.renderer.domElement);
@@ -81,6 +82,23 @@ export class Viewer {
         this.animate();
     }
 
+    createBackdropTexture() {
+        const canvas = document.createElement('canvas');
+        canvas.width = 512;
+        canvas.height = 512;
+        const context = canvas.getContext('2d');
+        const gradient = context.createRadialGradient(256, 225, 30, 256, 256, 380);
+        gradient.addColorStop(0, '#ffffff');
+        gradient.addColorStop(0.55, '#faf8ff');
+        gradient.addColorStop(1, '#efe9fa');
+        context.fillStyle = gradient;
+        context.fillRect(0, 0, 512, 512);
+
+        const texture = new THREE.CanvasTexture(canvas);
+        texture.colorSpace = THREE.SRGBColorSpace;
+        return texture;
+    }
+
     setModel(root, parts) {
         this.clearModel();
 
@@ -131,7 +149,13 @@ export class Viewer {
         const center = modelBox.getCenter(new THREE.Vector3());
         const size = modelBox.getSize(new THREE.Vector3());
         const modelRadius = Math.max(size.x, size.y, size.z) / 2;
-        const margin = Math.max(modelRadius * 0.12, 0.25);
+
+        if (modelRadius <= 0) {
+            this.parts.forEach((part) => {
+                part.explodePosition = part.basePosition.clone();
+            });
+            return;
+        }
 
         const items = this.parts.map((part, index) => {
             const box = new THREE.Box3().setFromObject(part.mesh);
@@ -139,52 +163,152 @@ export class Viewer {
             return {
                 part,
                 index,
-                worldCenter: box.getCenter(new THREE.Vector3()),
+                center: box.getCenter(new THREE.Vector3()),
+                half: partSize.clone().multiplyScalar(0.5),
                 radius: Math.max(partSize.x, partSize.y, partSize.z) / 2,
             };
         });
 
-        const goldenAngle = Math.PI * (3 - Math.sqrt(5));
-        const directions = items.map(({ worldCenter, index }) => {
-            const direction = worldCenter.clone().sub(center);
-            if (direction.lengthSq() < (modelRadius * 0.05) ** 2) {
-                const y = 1 - ((index + 0.5) / items.length) * 2;
-                const ring = Math.sqrt(Math.max(0, 1 - y * y));
-                direction.set(Math.cos(goldenAngle * index) * ring, y, Math.sin(goldenAngle * index) * ring);
-            }
-            return direction.normalize();
+        // Крупная деталь в центре сборки остаётся на месте и служит опорой для разборки.
+        const nearCenterLimit = modelRadius * 0.1;
+        const clusterLimit = modelRadius * 0.35;
+        const pickLargest = (list) => list.reduce(
+            (largest, item) => (!largest || item.radius > largest.radius ? item : largest),
+            null,
+        );
+        const nearCenter = items.filter((item) => item.center.distanceTo(center) <= nearCenterLimit);
+        const baseItem = pickLargest(nearCenter.length
+            ? nearCenter
+            : items.filter((item) => item.center.distanceTo(center) <= clusterLimit));
+        const clusterItems = items.filter((item) => item.center.distanceTo(center) <= clusterLimit);
+
+        // Разборку строим в плоскости начального вида: так детали не перекрывают
+        // друг друга на экране и гарантированно расходятся по габаритам.
+        const viewDirection = new THREE.Vector3(1, 0.8, 1).normalize();
+        const screenRight = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), viewDirection).normalize();
+        const screenUp = new THREE.Vector3().crossVectors(viewDirection, screenRight).normalize();
+
+        items.forEach((item) => {
+            const offset = item.center.clone().sub(center);
+            const half = item.half;
+            item.screen = new THREE.Vector2(offset.dot(screenRight), offset.dot(screenUp));
+            item.halfScreen = new THREE.Vector2(
+                Math.abs(screenRight.x) * half.x + Math.abs(screenRight.y) * half.y + Math.abs(screenRight.z) * half.z,
+                Math.abs(screenUp.x) * half.x + Math.abs(screenUp.y) * half.y + Math.abs(screenUp.z) * half.z,
+            );
+            item.direction = null;
         });
 
-        const placed = [];
-        items.sort((a, b) => b.radius - a.radius).forEach((item) => {
-            const direction = directions[item.index];
-            let distance = modelRadius + item.radius + margin;
-            let target = center.clone();
+        // Детали из центральной группы раскладываем по окружности,
+        // сохраняя их взаимный порядок слева направо.
+        const centeredItems = clusterItems
+            .filter((item) => item !== baseItem)
+            .map((item) => ({
+                item,
+                angle: item.screen.length() > modelRadius * 0.02 ? Math.atan2(item.screen.y, item.screen.x) : null,
+            }))
+            .sort((a, b) => {
+                if (a.angle !== null && b.angle !== null) return a.angle - b.angle;
+                if (a.angle === null && b.angle === null) {
+                    return b.item.radius - a.item.radius || a.item.index - b.item.index;
+                }
+                return a.angle === null ? 1 : -1;
+            });
 
-            for (let attempt = 0; attempt < 50; attempt++) {
-                target = center.clone().addScaledVector(direction, distance);
-                let shifted = false;
+        centeredItems.forEach(({ item }, order) => {
+            const angle = (order / centeredItems.length) * Math.PI * 2;
+            item.direction = new THREE.Vector2(Math.cos(angle), Math.sin(angle));
+        });
 
-                for (const other of placed) {
-                    const required = item.radius + other.radius + margin;
-                    const overlap = required - target.distanceTo(other.position);
-                    if (overlap > 0) {
-                        distance += overlap + margin;
-                        shifted = true;
-                        break;
-                    }
+        items.forEach((item) => {
+            if (item === baseItem) return;
+            if (item.direction) return;
+            item.direction = item.screen.lengthSq() > 1e-12
+                ? item.screen.clone().normalize()
+                : new THREE.Vector2(1, 0);
+        });
+
+        const gap = Math.max(modelRadius * 0.12, 0.05);
+        const minTravel = Math.max(modelRadius * 0.3, 0.05);
+
+        // Ближайшая точка выхода луча из расширенного прямоугольника уже размещённой детали.
+        const rayRectExit = (origin, direction, min, max) => {
+            let tMin = -Infinity;
+            let tMax = Infinity;
+
+            for (const axis of ['x', 'y']) {
+                if (Math.abs(direction[axis]) < 1e-8) {
+                    if (origin[axis] < min[axis] || origin[axis] > max[axis]) return null;
+                    continue;
                 }
 
-                if (!shifted) break;
+                let t1 = (min[axis] - origin[axis]) / direction[axis];
+                let t2 = (max[axis] - origin[axis]) / direction[axis];
+                if (t1 > t2) [t1, t2] = [t2, t1];
+
+                tMin = Math.max(tMin, t1);
+                tMax = Math.min(tMax, t2);
+                if (tMin > tMax) return null;
             }
 
-            placed.push({ position: target, radius: item.radius });
+            return tMax < 0 ? null : tMax;
+        };
 
-            const geometry = item.part.mesh.geometry;
-            if (!geometry.boundingBox) geometry.computeBoundingBox();
-            const localCenter = geometry.boundingBox.getCenter(new THREE.Vector3());
-            const targetLocal = item.part.mesh.parent.worldToLocal(target.clone());
-            item.part.explodePosition = targetLocal.sub(localCenter.multiply(item.part.baseScale));
+        const placedRects = [];
+        const orderedItems = [
+            ...(baseItem ? [baseItem] : []),
+            ...items
+                .filter((item) => item !== baseItem)
+                .sort((a, b) => b.radius - a.radius || a.index - b.index),
+        ];
+
+        orderedItems.forEach((item) => {
+            if (item === baseItem) {
+                item.targetScreen = item.screen.clone();
+                item.target = item.center.clone();
+                placedRects.push({
+                    minX: item.screen.x - item.halfScreen.x,
+                    minY: item.screen.y - item.halfScreen.y,
+                    maxX: item.screen.x + item.halfScreen.x,
+                    maxY: item.screen.y + item.halfScreen.y,
+                });
+                return;
+            }
+
+            let distance = minTravel;
+            const expandedMin = { x: 0, y: 0 };
+            const expandedMax = { x: 0, y: 0 };
+
+            placedRects.forEach((rect) => {
+                expandedMin.x = rect.minX - item.halfScreen.x - gap;
+                expandedMin.y = rect.minY - item.halfScreen.y - gap;
+                expandedMax.x = rect.maxX + item.halfScreen.x + gap;
+                expandedMax.y = rect.maxY + item.halfScreen.y + gap;
+                const exitDistance = rayRectExit(item.screen, item.direction, expandedMin, expandedMax);
+                if (exitDistance !== null) {
+                    distance = Math.max(distance, exitDistance + 0.001);
+                }
+            });
+
+            item.targetScreen = item.screen.clone().addScaledVector(item.direction, distance);
+            const shift = item.targetScreen.clone().sub(item.screen);
+            item.target = item.center.clone()
+                .addScaledVector(screenRight, shift.x)
+                .addScaledVector(screenUp, shift.y);
+            placedRects.push({
+                minX: item.targetScreen.x - item.halfScreen.x,
+                minY: item.targetScreen.y - item.halfScreen.y,
+                maxX: item.targetScreen.x + item.halfScreen.x,
+                maxY: item.targetScreen.y + item.halfScreen.y,
+            });
+        });
+
+        items.forEach((item) => {
+            const mesh = item.part.mesh;
+            const parent = mesh.parent ?? this.modelRoot;
+            const baseLocal = parent.worldToLocal(item.center.clone());
+            const targetLocal = parent.worldToLocal(item.target.clone());
+            item.part.explodePosition = item.part.basePosition.clone().add(targetLocal.sub(baseLocal));
         });
     }
 
@@ -258,7 +382,7 @@ export class Viewer {
         }
 
         const geometry = new THREE.BufferGeometry().setFromPoints(points);
-        const material = new THREE.LineBasicMaterial({ color: 0xcccccc });
+        const material = new THREE.LineBasicMaterial({ color: 0xc9bdea });
         this.gridGuides = new THREE.LineSegments(geometry, material);
         this.gridGuides.visible = false;
         this.scene.add(this.gridGuides);

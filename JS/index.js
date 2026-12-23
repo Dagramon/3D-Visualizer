@@ -1,5 +1,6 @@
 import demoModelText from '../OBJ/demo-model.obj?raw';
 import demoMetadataText from '../OBJ/demo-metadata.json?raw';
+import engineMetadataText from '../OBJ/engine-metadata.json?raw';
 import { Viewer } from './viewer.js';
 import { loadModelFromFile, collectParts } from './modelLoader.js';
 import {
@@ -13,6 +14,11 @@ import {
 } from './metadata.js';
 
 const $ = (selector) => document.querySelector(selector);
+
+const BUILTIN_METADATA = {
+    'engine.glb': engineMetadataText,
+    'engine.gltf': engineMetadataText,
+};
 
 const elements = {
     modeButtons: document.querySelectorAll('[data-mode]'),
@@ -125,7 +131,10 @@ async function loadModel(file, keepMetadata = false) {
     parts = collectParts(root);
 
     if (!pendingMetadata && !keepMetadata) {
-        metadata = createEmptyMetadata(file.name.replace(/\.[^.]+$/, ''));
+        const builtinMetadata = BUILTIN_METADATA[file.name.toLowerCase()];
+        metadata = builtinMetadata
+            ? parseMetadata(builtinMetadata)
+            : createEmptyMetadata(file.name.replace(/\.[^.]+$/, ''));
     }
 
     const activeMetadata = pendingMetadata ?? metadata;
